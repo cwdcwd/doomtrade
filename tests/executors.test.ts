@@ -1,10 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import type {
-  Balance,
-  OrderRequest,
-  OrderResult,
-  Position,
-} from "../src/executor/executor.js";
+import type { Balance, OrderRequest, OrderResult, Position } from "../src/executor/executor.js";
 
 // ── Mock infrastructure ────────────────────────────────────────
 // We mock the dynamic import of the SDK packages so that no real
@@ -13,16 +8,26 @@ import type {
 // calls performed inside the executors.
 
 /* ---- Alpaca mock ---- */
-const alpacaSubmitOrder = vi.fn();
-const alpacaCancelOrder = vi.fn();
-const alpacaGetPositions = vi.fn();
+// Shape mirrors @alpacahq/alpaca-trade-api v4: `new Alpaca({keyId, secret, paper})`
+// exposes `trading.orders.*`, `trading.positions.*` and `trading.account.*`.
+const alpacaMarket = vi.fn();
+const alpacaLimit = vi.fn();
+const alpacaStop = vi.fn();
+const alpacaDeleteOrderByOrderID = vi.fn();
+const alpacaGetAllOpenPositions = vi.fn();
 const alpacaGetAccount = vi.fn();
 
 const AlpacaMock = vi.fn().mockImplementation(function () { return {
-  submitOrder: alpacaSubmitOrder,
-  cancelOrder: alpacaCancelOrder,
-  getPositions: alpacaGetPositions,
-  getAccount: alpacaGetAccount,
+  trading: {
+    orders: {
+      market: alpacaMarket,
+      limit: alpacaLimit,
+      stop: alpacaStop,
+      deleteOrderByOrderID: alpacaDeleteOrderByOrderID,
+    },
+    positions: { getAllOpenPositions: alpacaGetAllOpenPositions },
+    account: { getAccount: alpacaGetAccount },
+  },
 }; });
 
 vi.mock("@alpacahq/alpaca-trade-api", () => ({
@@ -62,39 +67,45 @@ async function importCCXT() {
 
 // ── Helpers ────────────────────────────────────────────────────
 
-function alpacaOrderResp(overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
+function alpacaOrderResp(
+  overrides: Partial<Record<string, unknown>> = {},
+): Record<string, unknown> {
   return {
     id: "alpaca-order-1",
-    client_order_id: "client-1",
+    clientOrderId: "client-1",
     symbol: "AAPL",
     side: "buy",
     type: "market",
     qty: "10",
-    filled_avg_price: "185.50",
+    filledAvgPrice: "185.50",
     status: "filled",
-    created_at: "2024-01-15T10:30:00Z",
+    createdAt: "2024-01-15T10:30:00Z",
     ...overrides,
   };
 }
 
-function alpacaPositionResp(overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
+function alpacaPositionResp(
+  overrides: Partial<Record<string, unknown>> = {},
+): Record<string, unknown> {
   return {
     symbol: "AAPL",
     qty: "10",
-    avg_entry_price: "180.00",
+    avgEntryPrice: "180.00",
     side: "long",
-    unrealized_pl: "55.00",
-    market_value: "1855.00",
+    unrealizedPl: "55.00",
+    marketValue: "1855.00",
     ...overrides,
   };
 }
 
-function alpacaAccountResp(overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
+function alpacaAccountResp(
+  overrides: Partial<Record<string, unknown>> = {},
+): Record<string, unknown> {
   return {
     id: "acct-1",
     cash: "50000.00",
     equity: "100000.00",
-    created_at: "2024-01-01T00:00:00Z",
+    createdAt: "2024-01-01T00:00:00Z",
     ...overrides,
   };
 }
@@ -116,7 +127,9 @@ function ccxtOrderResp(overrides: Partial<Record<string, unknown>> = {}): Record
   };
 }
 
-function ccxtPositionResp(overrides: Partial<Record<string, unknown>> = {}): Record<string, unknown> {
+function ccxtPositionResp(
+  overrides: Partial<Record<string, unknown>> = {},
+): Record<string, unknown> {
   return {
     symbol: "BTC/USDT",
     contracts: 0.5,
@@ -138,9 +151,15 @@ describe("AlpacaExecutor", () => {
     vi.clearAllMocks();
     AlpacaExecutor = await importAlpaca();
     // Reset all mock return values to sensible defaults.
-    alpacaSubmitOrder.mockResolvedValue(alpacaOrderResp());
-    alpacaCancelOrder.mockResolvedValue(undefined);
-    alpacaGetPositions.mockResolvedValue([]);
+    alpacaMarket.mockResolvedValue(alpacaOrderResp());
+    alpacaLimit.mockResolvedValue(
+      alpacaOrderResp({ type: "limit", status: "new", filledAvgPrice: null }),
+    );
+    alpacaStop.mockResolvedValue(
+      alpacaOrderResp({ type: "stop", status: "new", filledAvgPrice: null }),
+    );
+    alpacaDeleteOrderByOrderID.mockResolvedValue(undefined);
+    alpacaGetAllOpenPositions.mockResolvedValue([]);
     alpacaGetAccount.mockResolvedValue(alpacaAccountResp());
 
     executor = new AlpacaExecutor({
@@ -208,13 +227,12 @@ describe("AlpacaExecutor", () => {
 
       const result = await executor.placeOrder(order);
 
-      expect(alpacaSubmitOrder).toHaveBeenCalledTimes(1);
-      const call = alpacaSubmitOrder.mock.calls[0]![0];
-      expect(call.type).toBe("market");
+      expect(alpacaMarket).toHaveBeenCalledTimes(1);
+      const call = alpacaMarket.mock.calls[0]![0];
       expect(call.side).toBe("buy");
       expect(call.qty).toBe(10);
-      expect(call.time_in_force).toBe("day");
-      expect(call.client_order_id).toBe("client-1");
+      expect(call.timeInForce).toBe("day");
+      expect(call.clientOrderId).toBe("client-1");
 
       expect(result.id).toBe("alpaca-order-1");
       expect(result.status).toBe("filled");
@@ -226,9 +244,7 @@ describe("AlpacaExecutor", () => {
     });
 
     it("should fill a market sell order", async () => {
-      alpacaSubmitOrder.mockResolvedValue(
-        alpacaOrderResp({ side: "sell", filled_avg_price: "186.00" }),
-      );
+      alpacaMarket.mockResolvedValue(alpacaOrderResp({ side: "sell", filledAvgPrice: "186.00" }));
 
       const result = await executor.placeOrder({
         symbol: "AAPL",
@@ -244,12 +260,12 @@ describe("AlpacaExecutor", () => {
   });
 
   describe("placeOrder — limit", () => {
-    it("should submit a limit order with limit_price", async () => {
-      alpacaSubmitOrder.mockResolvedValue(
+    it("should submit a limit order with limitPrice", async () => {
+      alpacaLimit.mockResolvedValue(
         alpacaOrderResp({
           type: "limit",
           status: "new",
-          filled_avg_price: null,
+          filledAvgPrice: null,
         }),
       );
 
@@ -261,9 +277,9 @@ describe("AlpacaExecutor", () => {
         limitPrice: 184.0,
       });
 
-      const call = alpacaSubmitOrder.mock.calls[0]![0];
-      expect(call.type).toBe("limit");
-      expect(call.limit_price).toBe(184.0);
+      expect(alpacaLimit).toHaveBeenCalledTimes(1);
+      const call = alpacaLimit.mock.calls[0]![0];
+      expect(call.limitPrice).toBe(184.0);
       expect(result.status).toBe("pending");
       expect(result.fillPrice).toBeNull();
     });
@@ -278,17 +294,18 @@ describe("AlpacaExecutor", () => {
 
       expect(result.status).toBe("rejected");
       expect(result.error).toMatch(/limitPrice/i);
-      expect(alpacaSubmitOrder).not.toHaveBeenCalled();
+      expect(alpacaMarket).not.toHaveBeenCalled();
+      expect(alpacaLimit).not.toHaveBeenCalled();
     });
   });
 
   describe("placeOrder — stop", () => {
-    it("should submit a stop order with stop_price", async () => {
-      alpacaSubmitOrder.mockResolvedValue(
+    it("should submit a stop order with stopPrice", async () => {
+      alpacaStop.mockResolvedValue(
         alpacaOrderResp({
           type: "stop",
           status: "new",
-          filled_avg_price: null,
+          filledAvgPrice: null,
         }),
       );
 
@@ -300,9 +317,9 @@ describe("AlpacaExecutor", () => {
         stopPrice: 180.0,
       });
 
-      const call = alpacaSubmitOrder.mock.calls[0]![0];
-      expect(call.type).toBe("stop");
-      expect(call.stop_price).toBe(180.0);
+      expect(alpacaStop).toHaveBeenCalledTimes(1);
+      const call = alpacaStop.mock.calls[0]![0];
+      expect(call.stopPrice).toBe(180.0);
       expect(result.status).toBe("pending");
     });
 
@@ -335,7 +352,7 @@ describe("AlpacaExecutor", () => {
 
   describe("placeOrder — API error", () => {
     it("should return rejected result on API error", async () => {
-      alpacaSubmitOrder.mockRejectedValue(new Error("Insufficient buying power"));
+      alpacaMarket.mockRejectedValue(new Error("Insufficient buying power"));
 
       const result = await executor.placeOrder({
         symbol: "AAPL",
@@ -352,12 +369,12 @@ describe("AlpacaExecutor", () => {
   describe("cancelOrder", () => {
     it("should return true on successful cancel", async () => {
       const ok = await executor.cancelOrder("alpaca-order-1");
-      expect(alpacaCancelOrder).toHaveBeenCalledWith("alpaca-order-1");
+      expect(alpacaDeleteOrderByOrderID).toHaveBeenCalledWith({ orderId: "alpaca-order-1" });
       expect(ok).toBe(true);
     });
 
     it("should return false on cancel error", async () => {
-      alpacaCancelOrder.mockRejectedValue(new Error("Order not found"));
+      alpacaDeleteOrderByOrderID.mockRejectedValue(new Error("Order not found"));
       const ok = await executor.cancelOrder("bad-id");
       expect(ok).toBe(false);
     });
@@ -365,15 +382,15 @@ describe("AlpacaExecutor", () => {
 
   describe("getPositions", () => {
     it("should map Alpaca positions to Position[]", async () => {
-      alpacaGetPositions.mockResolvedValue([
-        alpacaPositionResp({ symbol: "AAPL", qty: "10", avg_entry_price: "180.00" }),
+      alpacaGetAllOpenPositions.mockResolvedValue([
+        alpacaPositionResp({ symbol: "AAPL", qty: "10", avgEntryPrice: "180.00" }),
         alpacaPositionResp({
           symbol: "GOOGL",
           qty: "5",
-          avg_entry_price: "150.00",
+          avgEntryPrice: "150.00",
           side: "short",
-          unrealized_pl: "-20.00",
-          market_value: "750.00",
+          unrealizedPl: "-20.00",
+          marketValue: "750.00",
         }),
       ]);
 
@@ -396,7 +413,7 @@ describe("AlpacaExecutor", () => {
     });
 
     it("should return empty array when no positions", async () => {
-      alpacaGetPositions.mockResolvedValue([]);
+      alpacaGetAllOpenPositions.mockResolvedValue([]);
       const positions = await executor.getPositions();
       expect(positions).toEqual([]);
     });
@@ -421,13 +438,18 @@ describe("AlpacaExecutor", () => {
   });
 
   describe("paper mode flag", () => {
-    it("should pass paper=true to the SDK constructor", async () => {
+    it("should pass keyId, secret and paper=true to the SDK constructor", async () => {
       // Trigger client creation.
       await executor.getBalance();
 
-      expect(AlpacaMock).toHaveBeenCalledWith(
-        expect.objectContaining({ paper: true }),
-      );
+      // The v4 SDK constructor takes `secret` (not `secretKey`); passing the
+      // wrong name throws "Explicit Alpaca key authentication requires both
+      // keyId and secret" in the real SDK.
+      expect(AlpacaMock).toHaveBeenCalledWith({
+        keyId: "test-key",
+        secret: "test-secret",
+        paper: true,
+      });
     });
 
     it("should pass paper=false for live mode", async () => {
@@ -439,9 +461,7 @@ describe("AlpacaExecutor", () => {
       alpacaGetAccount.mockResolvedValue(alpacaAccountResp());
       await liveExecutor.getBalance();
 
-      expect(AlpacaMock).toHaveBeenCalledWith(
-        expect.objectContaining({ paper: false }),
-      );
+      expect(AlpacaMock).toHaveBeenCalledWith(expect.objectContaining({ paper: false }));
     });
   });
 });
@@ -521,14 +541,9 @@ describe("CCXTExecutor", () => {
         clientOrderId: "client-1",
       });
 
-      expect(ccxtCreateOrder).toHaveBeenCalledWith(
-        "BTC/USDT",
-        "market",
-        "buy",
-        0.5,
-        undefined,
-        { clientOrderId: "client-1" },
-      );
+      expect(ccxtCreateOrder).toHaveBeenCalledWith("BTC/USDT", "market", "buy", 0.5, undefined, {
+        clientOrderId: "client-1",
+      });
       expect(result.id).toBe("ccxt-order-1");
       expect(result.status).toBe("filled");
       expect(result.fillPrice).toBe(65000);
@@ -536,9 +551,7 @@ describe("CCXTExecutor", () => {
     });
 
     it("should fill a market sell order", async () => {
-      ccxtCreateOrder.mockResolvedValue(
-        ccxtOrderResp({ side: "sell", average: 66000 }),
-      );
+      ccxtCreateOrder.mockResolvedValue(ccxtOrderResp({ side: "sell", average: 66000 }));
 
       const result = await executor.placeOrder({
         symbol: "BTC/USDT",
@@ -567,14 +580,7 @@ describe("CCXTExecutor", () => {
         limitPrice: 64500,
       });
 
-      expect(ccxtCreateOrder).toHaveBeenCalledWith(
-        "BTC/USDT",
-        "limit",
-        "buy",
-        0.5,
-        64500,
-        {},
-      );
+      expect(ccxtCreateOrder).toHaveBeenCalledWith("BTC/USDT", "limit", "buy", 0.5, 64500, {});
       expect(result.status).toBe("pending");
       expect(result.fillPrice).toBe(64500);
     });
@@ -777,4 +783,9 @@ describe("interface conformance", () => {
 });
 
 // Reference the types so they're not stripped by isolatedModules.
-export type _Types = { balance: Balance; order: OrderRequest; result: OrderResult; position: Position };
+export type _Types = {
+  balance: Balance;
+  order: OrderRequest;
+  result: OrderResult;
+  position: Position;
+};
