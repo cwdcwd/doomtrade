@@ -374,6 +374,6 @@ describe("buildServer", () => {
 
     const js = await supertest(app).get("/app.js");
     expect(js.status).toBe(200);
-    expect(js.type).toBe("application/javascript");
+    expect(js.type).toBe("text/javascript");
   });
 });
