@@ -17,7 +17,7 @@ const alpacaDeleteOrderByOrderID = vi.fn();
 const alpacaGetAllOpenPositions = vi.fn();
 const alpacaGetAccount = vi.fn();
 
-const AlpacaMock = vi.fn().mockImplementation(() => ({
+const AlpacaMock = vi.fn().mockImplementation(function () { return {
   trading: {
     orders: {
       market: alpacaMarket,
@@ -28,7 +28,7 @@ const AlpacaMock = vi.fn().mockImplementation(() => ({
     positions: { getAllOpenPositions: alpacaGetAllOpenPositions },
     account: { getAccount: alpacaGetAccount },
   },
-}));
+}; });
 
 vi.mock("@alpacahq/alpaca-trade-api", () => ({
   Alpaca: AlpacaMock,
@@ -40,14 +40,14 @@ const ccxtCancelOrder = vi.fn();
 const ccxtFetchPositions = vi.fn();
 const ccxtFetchBalance = vi.fn();
 
-const BinanceMock = vi.fn().mockImplementation(() => ({
+const BinanceMock = vi.fn().mockImplementation(function () { return {
   apiKey: "",
   secret: "",
   createOrder: ccxtCreateOrder,
   cancelOrder: ccxtCancelOrder,
   fetchPositions: ccxtFetchPositions,
   fetchBalance: ccxtFetchBalance,
-}));
+}; });
 
 vi.mock("ccxt", () => ({
   binance: BinanceMock,
