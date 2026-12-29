@@ -4,7 +4,14 @@
  * Wraps `@alpacahq/alpaca-trade-api` (v4) and adapts it to the unified
  * Executor interface. The SDK is imported dynamically so the package is
  * only required when this executor is actually used; if it is missing a
- * clear error is thrown on construction.
+ * clear error is thrown on first use.
+ *
+ * The v4 SDK exposes a grouped client: `new Alpaca({ keyId, secret, paper })`
+ * with `alpaca.trading.orders.{market,limit,stop,deleteOrderByOrderID}`,
+ * `alpaca.trading.positions.getAllOpenPositions()` and
+ * `alpaca.trading.account.getAccount()`. The constructor takes `secret`
+ * (not `secretKey`) and there are no top-level submitOrder/cancelOrder/
+ * getPositions/getAccount methods on the client.
  */
 
 import type { Balance, Executor, OrderRequest, OrderResult, Position } from "./executor.js";
@@ -17,57 +24,65 @@ export interface AlpacaConfig {
 }
 
 /**
- * Minimal structural type for the pieces of the Alpaca SDK we call.
- * We keep this local so tsc doesn't need the package installed.
+ * Minimal structural types for the pieces of the Alpaca SDK we call.
+ * Kept local so tsc doesn't need the package installed. Field names follow
+ * the SDK's camelCase models (see node_modules/@alpacahq/alpaca-trade-api).
  */
-interface AlpacaOrderParams {
-  symbol: string;
-  qty: number;
-  side: "buy" | "sell";
-  type: "market" | "limit" | "stop" | "stop_limit";
-  time_in_force: "day" | "gtc" | "ioc" | "fok";
-  limit_price?: number;
-  stop_price?: number;
-  client_order_id?: string;
-}
-
 interface AlpacaOrderResponse {
-  id: string;
-  client_order_id?: string;
-  symbol: string;
-  side: string;
-  type: string;
-  qty: string;
-  filled_avg_price: string | null;
-  status: string;
-  created_at: string;
+  id?: string;
+  clientOrderId?: string;
+  symbol?: string;
+  side?: string;
+  type?: string;
+  qty?: string | null;
+  filledAvgPrice?: string | null;
+  status?: string;
+  createdAt?: Date | string;
 }
 
 interface AlpacaPositionResponse {
   symbol: string;
   qty: string;
-  avg_entry_price: string;
+  avgEntryPrice: string;
   side: string;
-  unrealized_pl?: string;
-  market_value?: string;
+  unrealizedPl?: string;
+  marketValue?: string;
 }
 
 interface AlpacaAccountResponse {
-  id: string;
-  cash: string;
-  equity: string;
-  created_at: string;
+  id?: string;
+  cash?: string;
+  equity?: string;
+  createdAt?: Date | string;
 }
 
-interface AlpacaClient {
-  submitOrder(params: AlpacaOrderParams): Promise<AlpacaOrderResponse>;
-  cancelOrder(id: string): Promise<void>;
-  getPositions(): Promise<AlpacaPositionResponse[]>;
-  getAccount(): Promise<AlpacaAccountResponse>;
+interface AlpacaCommonOrderInput {
+  symbol: string;
+  side: "buy" | "sell";
+  qty: number;
+  timeInForce: "day";
+  clientOrderId?: string;
+}
+
+interface AlpacaTradingClient {
+  orders: {
+    market(input: AlpacaCommonOrderInput): Promise<AlpacaOrderResponse>;
+    limit(input: AlpacaCommonOrderInput & { limitPrice: number }): Promise<AlpacaOrderResponse>;
+    stop(input: AlpacaCommonOrderInput & { stopPrice: number }): Promise<AlpacaOrderResponse>;
+    deleteOrderByOrderID(req: { orderId: string }): Promise<void>;
+  };
+  positions: {
+    getAllOpenPositions(): Promise<AlpacaPositionResponse[]>;
+  };
+  account: {
+    getAccount(): Promise<AlpacaAccountResponse>;
+  };
 }
 
 interface AlpacaSdk {
-  Alpaca: new (options: { keyId: string; secretKey: string; paper: boolean }) => AlpacaClient;
+  Alpaca: new (options: { keyId: string; secret: string; paper: boolean }) => {
+    trading: AlpacaTradingClient;
+  };
 }
 
 /** Cache the dynamically imported SDK across instances. */
@@ -79,19 +94,8 @@ async function loadSdk(): Promise<AlpacaSdk> {
     // Dynamic import — the package is optional.
     // @ts-ignore — optional dependency, may not be installed
     const mod = (await import("@alpacahq/alpaca-trade-api")) as unknown;
-    // The v4 SDK exposes a named `Alpaca` constructor.
     if (mod && typeof (mod as Record<string, unknown>).Alpaca === "function") {
       sdkCache = mod as AlpacaSdk;
-      return sdkCache;
-    }
-    // Some bundlings expose the constructor as the default export.
-    if (mod && typeof mod === "function") {
-      const ctor = mod as unknown as new (o: {
-        keyId: string;
-        secretKey: string;
-        paper: boolean;
-      }) => AlpacaClient;
-      sdkCache = { Alpaca: ctor };
       return sdkCache;
     }
   } catch {
@@ -109,6 +113,11 @@ function toNum(value: string | null | undefined): number | null {
   return Number.isNaN(n) ? null : n;
 }
 
+function toIso(value: Date | string | undefined): string {
+  if (value === undefined) return new Date().toISOString();
+  return value instanceof Date ? value.toISOString() : value;
+}
+
 /** Map Alpaca order status string to our OrderStatus. */
 function mapStatus(raw: string): OrderResult["status"] {
   const s = raw.toLowerCase();
@@ -121,7 +130,7 @@ function mapStatus(raw: string): OrderResult["status"] {
 
 export class AlpacaExecutor implements Executor {
   readonly name: string;
-  private client: AlpacaClient | null = null;
+  private client: AlpacaTradingClient | null = null;
   private readonly config: AlpacaConfig;
 
   constructor(config: AlpacaConfig) {
@@ -132,21 +141,20 @@ export class AlpacaExecutor implements Executor {
     this.name = config.paper ? "alpaca-paper" : "alpaca-live";
   }
 
-  /** Lazily create the underlying Alpaca client. */
-  private async getClient(): Promise<AlpacaClient> {
+  /** Lazily create the underlying Alpaca trading client. */
+  private async getClient(): Promise<AlpacaTradingClient> {
     if (this.client) return this.client;
     const sdk = await loadSdk();
-    this.client = new sdk.Alpaca({
+    const alpaca = new sdk.Alpaca({
       keyId: this.config.keyId,
-      secretKey: this.config.secretKey,
+      secret: this.config.secretKey,
       paper: this.config.paper,
     });
+    this.client = alpaca.trading;
     return this.client;
   }
 
   async placeOrder(order: OrderRequest): Promise<OrderResult> {
-    const client = await this.getClient();
-
     if (order.quantity <= 0) {
       return this.reject(order, "Quantity must be positive");
     }
@@ -157,36 +165,37 @@ export class AlpacaExecutor implements Executor {
       return this.reject(order, "Stop orders require a stopPrice");
     }
 
-    const params: AlpacaOrderParams = {
+    const client = await this.getClient();
+    const base: AlpacaCommonOrderInput = {
       symbol: order.symbol,
-      qty: order.quantity,
       side: order.side,
-      type: order.orderType, // "market" | "limit" | "stop"
-      time_in_force: "day",
-      client_order_id: order.clientOrderId,
+      qty: order.quantity,
+      timeInForce: "day",
+      clientOrderId: order.clientOrderId,
     };
-    if (order.orderType === "limit") {
-      params.limit_price = order.limitPrice;
-    }
-    if (order.orderType === "stop") {
-      params.stop_price = order.stopPrice;
-    }
 
     try {
-      const resp = await client.submitOrder(params);
-      const fillPrice = toNum(resp.filled_avg_price);
+      let resp: AlpacaOrderResponse;
+      if (order.orderType === "limit") {
+        resp = await client.orders.limit({ ...base, limitPrice: order.limitPrice! });
+      } else if (order.orderType === "stop") {
+        resp = await client.orders.stop({ ...base, stopPrice: order.stopPrice! });
+      } else {
+        resp = await client.orders.market(base);
+      }
+      const fillPrice = toNum(resp.filledAvgPrice);
       return {
-        id: resp.id,
-        clientOrderId: resp.client_order_id ?? order.clientOrderId,
-        symbol: resp.symbol,
+        id: resp.id ?? "",
+        clientOrderId: resp.clientOrderId ?? order.clientOrderId,
+        symbol: resp.symbol ?? order.symbol,
         side: order.side,
         orderType: order.orderType,
         quantity: order.quantity,
         fillPrice,
-        status: mapStatus(resp.status),
+        status: mapStatus(resp.status ?? "new"),
         fee: 0,
         realizedPnl: 0,
-        timestamp: resp.created_at ?? new Date().toISOString(),
+        timestamp: toIso(resp.createdAt),
       };
     } catch (err) {
       return this.reject(order, err instanceof Error ? err.message : String(err));
@@ -196,7 +205,7 @@ export class AlpacaExecutor implements Executor {
   async cancelOrder(id: string): Promise<boolean> {
     const client = await this.getClient();
     try {
-      await client.cancelOrder(id);
+      await client.orders.deleteOrderByOrderID({ orderId: id });
       return true;
     } catch {
       return false;
@@ -205,20 +214,20 @@ export class AlpacaExecutor implements Executor {
 
   async getPositions(): Promise<Position[]> {
     const client = await this.getClient();
-    const raw = await client.getPositions();
+    const raw = await client.positions.getAllOpenPositions();
     return raw.map((p) => ({
       symbol: p.symbol,
       quantity: Number(p.qty),
-      avgEntryPrice: Number(p.avg_entry_price),
+      avgEntryPrice: Number(p.avgEntryPrice),
       side: p.side === "short" ? "short" : "long",
-      unrealizedPnl: toNum(p.unrealized_pl) ?? undefined,
-      marketValue: toNum(p.market_value) ?? undefined,
+      unrealizedPnl: toNum(p.unrealizedPl) ?? undefined,
+      marketValue: toNum(p.marketValue) ?? undefined,
     }));
   }
 
   async getBalance(): Promise<Balance> {
     const client = await this.getClient();
-    const acct = await client.getAccount();
+    const acct = await client.account.getAccount();
     const cash = toNum(acct.cash) ?? 0;
     const equity = toNum(acct.equity) ?? cash;
     return {
